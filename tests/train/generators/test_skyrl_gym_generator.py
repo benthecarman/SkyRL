@@ -2494,3 +2494,108 @@ async def test_agent_loop_closes_env_on_generate_error(mock_make, mock_tokenizer
 
     env_mock.close.assert_called_once()
     mock_llm.finish_session.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_agent_loop_handles_prompt_filling_max_model_len_cleanly(mock_make, mock_tokenizer, mock_env_cfg):
+    env_mock = MagicMock()
+    env_mock.init.return_value = ([{"role": "user", "content": "hi"}], {})
+    env_mock.get_metrics.return_value = {}
+    mock_make.return_value = env_mock
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock()
+    mock_llm.finish_session = AsyncMock()
+
+    cfg = GeneratorConfig()
+    cfg.sampling_params.max_generate_length = 10
+    cfg.max_input_length = 100
+    cfg.batched = False
+    cfg.max_turns = 3
+    cfg.use_conversation_multi_turn = True
+    # Initial prompt is 4 tokens, already filling max_model_len=4.
+    cfg.inference_engine.engine_init_kwargs = {"max_model_len": 4}
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+
+    out = await generator.generate(
+        {
+            "prompts": [[{"role": "user", "content": "hi"}]],
+            "env_extras": [{}],
+            "env_classes": [mock_env_cfg.env_class],
+        }
+    )
+
+    mock_llm.generate.assert_not_awaited()
+    assert out["stop_reasons"] == ["length"]
+    assert out["loss_masks"] == [[0]]
+    assert out["rewards"] == [[0.0]]
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_step_wise_marks_last_step_length_when_max_model_len_exhausted(mock_make, mock_env_cfg):
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 4
+    tokenizer.eos_token = "<|end_of_turn|>"
+    # Each message adds 4 tokens so turn 1 has 4 tokens and after turn 1 + obs chat_history has 12 tokens >= 10.
+    tokenizer.apply_chat_template.side_effect = lambda msgs, **kw: [1, 2, 3, 4] * len(msgs)
+    tokenizer.decode.side_effect = lambda ids, **kw: "decoded"
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock(
+        return_value={
+            "responses": ["step"],
+            "stop_reasons": ["stop"],
+            "response_logprobs": None,
+            "response_ids": [[10, 11, 12, 4]],
+        }
+    )
+    mock_llm.finish_session = AsyncMock()
+
+    class ContinuingEnv(BaseTextEnv):
+        def init(self, prompt):
+            return prompt, {}
+
+        def step(self, action):
+            return BaseTextEnvStepOutput(
+                observations=[{"role": "user", "content": "next"}], reward=1.0, done=False, metadata={}
+            )
+
+    mock_make.return_value = ContinuingEnv()
+
+    cfg = GeneratorConfig()
+    cfg.sampling_params.max_generate_length = 10
+    cfg.max_input_length = 100
+    cfg.batched = False
+    cfg.max_turns = 5
+    cfg.use_conversation_multi_turn = True
+    cfg.step_wise_trajectories = True
+    cfg.inference_engine.engine_init_kwargs = {"max_model_len": 10}
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=tokenizer,
+    )
+    generator.base_conversation_token_ids = []
+
+    from skyrl.train.generators.base import TrajectoryID
+
+    out = await generator.generate(
+        {
+            "prompts": [[{"role": "user", "content": "hi"}]],
+            "env_extras": [{}],
+            "env_classes": [mock_env_cfg.env_class],
+            "trajectory_ids": [TrajectoryID(instance_id="u0", repetition_id=0)],
+        }
+    )
+
+    assert out["stop_reasons"] == ["length"]

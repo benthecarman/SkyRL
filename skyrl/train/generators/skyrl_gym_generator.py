@@ -543,6 +543,8 @@ class SkyRLGymGenerator(GeneratorInterface):
             )
 
             max_model_len = self._get_configured_max_model_len()
+            new_obs: ConversationType = []
+            stop_reason = "stop"
 
             while not agent_loop_state.done:
 
@@ -572,6 +574,8 @@ class SkyRLGymGenerator(GeneratorInterface):
                 )
                 if eff_max_tokens <= 0:
                     stop_reason = "length"
+                    if is_step_wise and agent_loop_output.step_outputs:
+                        agent_loop_output.step_outputs[-1].stop_reason = "length"
                     break
 
                 routed_expert_trace = agent_loop_state.routed_expert_trace
@@ -752,34 +756,51 @@ class SkyRLGymGenerator(GeneratorInterface):
             # Note that during the agent loop, we still add the final observation messages/ tokens because we terminate the agent loop if the input length
             # exceeds the maximum
             if retokenize_chat_history:
-                response_encodings = self.tokenizer.apply_chat_template(
-                    agent_loop_state.chat_history[
-                        initial_chat_history_length : len(agent_loop_state.chat_history) - len(new_obs)
-                    ],
-                    chat_template=self.custom_chat_template,
-                    add_generation_prompt=False,
-                    return_dict=True,
-                    return_assistant_tokens_mask=True,
-                    tokenize=True,
-                    **template_kwargs,
-                )
-                loss_mask = response_encodings["assistant_masks"]
-                response_ids = response_encodings["input_ids"]
+                if not per_step_rewards:
+                    eos_id = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
+                    response_ids = [eos_id]
+                    loss_mask = [0]
+                    per_step_rewards = [(0.0, 0)]
+                else:
+                    response_encodings = self.tokenizer.apply_chat_template(
+                        agent_loop_state.chat_history[
+                            initial_chat_history_length : len(agent_loop_state.chat_history) - len(new_obs)
+                        ],
+                        chat_template=self.custom_chat_template,
+                        add_generation_prompt=False,
+                        return_dict=True,
+                        return_assistant_tokens_mask=True,
+                        tokenize=True,
+                        **template_kwargs,
+                    )
+                    loss_mask = response_encodings["assistant_masks"]
+                    response_ids = response_encodings["input_ids"]
             elif not self.generator_cfg.step_wise_trajectories:
-                assert not any(
-                    agent_loop_state.loss_mask[agent_loop_state.response_end_idx - initial_prompt_length + 1 :]
-                ), "loss_mask at index after response end should be all 0"
-                loss_mask = agent_loop_state.loss_mask[: agent_loop_state.response_end_idx - initial_prompt_length + 1]
-                response_ids = agent_loop_state.input_ids[initial_prompt_length : agent_loop_state.response_end_idx + 1]
-                if agent_loop_state.rollout_logprobs is not None:
-                    rollout_logprobs = agent_loop_state.rollout_logprobs[
+                if agent_loop_state.response_end_idx is None:
+                    eos_id = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
+                    response_ids = [eos_id]
+                    loss_mask = [0]
+                    rollout_logprobs = [0.0] if get_logprobs else None
+                    per_step_rewards = [(0.0, 0)]
+                else:
+                    assert not any(
+                        agent_loop_state.loss_mask[agent_loop_state.response_end_idx - initial_prompt_length + 1 :]
+                    ), "loss_mask at index after response end should be all 0"
+                    loss_mask = agent_loop_state.loss_mask[
                         : agent_loop_state.response_end_idx - initial_prompt_length + 1
                     ]
-                # fix index for per_step_rewards
-                per_step_rewards = [(reward, idx - initial_prompt_length) for reward, idx in per_step_rewards]
-                assert len(loss_mask) == len(
-                    response_ids
-                ), f"loss_mask and response_ids should have the same length, got {len(loss_mask)} and {len(response_ids)}"
+                    response_ids = agent_loop_state.input_ids[
+                        initial_prompt_length : agent_loop_state.response_end_idx + 1
+                    ]
+                    if agent_loop_state.rollout_logprobs is not None:
+                        rollout_logprobs = agent_loop_state.rollout_logprobs[
+                            : agent_loop_state.response_end_idx - initial_prompt_length + 1
+                        ]
+                    # fix index for per_step_rewards
+                    per_step_rewards = [(reward, idx - initial_prompt_length) for reward, idx in per_step_rewards]
+                    assert len(loss_mask) == len(
+                        response_ids
+                    ), f"loss_mask and response_ids should have the same length, got {len(loss_mask)} and {len(response_ids)}"
 
             appended_eos_token = False
             if not self.use_conversation_multi_turn:
