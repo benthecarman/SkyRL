@@ -46,10 +46,11 @@ def test_offload_to_cpu_frees_grads_and_optimizer_before_model(monkeypatch):
 
 def test_offload_to_cpu_skips_intermediate_flush_when_model_not_offloaded(monkeypatch):
     events = []
+    offload_model = Mock()
 
     monkeypatch.setattr(strategy, "offload_megatron_grads_to_cpu", lambda model: events.append("grads"))
     monkeypatch.setattr(strategy, "offload_megatron_optimizer", lambda opt: events.append("optimizer"))
-    monkeypatch.setattr(strategy, "offload_megatron_model_to_cpu", Mock())
+    monkeypatch.setattr(strategy, "offload_megatron_model_to_cpu", offload_model)
     monkeypatch.setattr(strategy.gc, "collect", lambda: events.append("gc"))
     monkeypatch.setattr(strategy.torch.cuda, "synchronize", lambda: events.append("sync"))
     monkeypatch.setattr(strategy.torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
@@ -60,3 +61,4 @@ def test_offload_to_cpu_skips_intermediate_flush_when_model_not_offloaded(monkey
     owner.offload_to_cpu(model=object(), optimizer=None, offload_optimizer=True, offload_model=False)
 
     assert events == ["grads", "gc", "sync", "empty_cache"]
+    offload_model.assert_not_called()
